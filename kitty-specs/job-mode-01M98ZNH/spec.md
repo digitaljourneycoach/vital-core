@@ -62,6 +62,18 @@ does now.
 - [x] ✓ README gains a short "Job mode" section; `ARCHITECTURE.md` shows
       where it sits beside `scan.js`.
 
+### WP04: PDF jobs
+
+- [x] ✓ A PDF job takes one PDF URL on the site's own registrable domain,
+      plus the caller's last ETag, Last-Modified and MD5, and returns
+      `analysed` (pdf-crawler's compact result, as `pdf-audit.json` keeps
+      it), `unchanged` (304 or the same MD5, with no analysis) or `error`.
+- [x] ✓ It follows robots.txt for each host it fetches from, refuses
+      redirects off the domain, and deletes the download before it returns.
+- [x] ✓ The runner answers `POST /pdf` only when `VITAL_PDF_CHECKER` names a
+      pdf-crawler checkout (otherwise 501); `/health` says whether it can.
+      Analysis runs as a child process, so other slots keep working.
+
 ### Sustainability
 
 - [x] ✓ Job mode adds no client-side JavaScript and no published output. It

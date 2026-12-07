@@ -3,6 +3,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { chromium } from 'playwright';
 import { jobLaunchOptions, runPageJob, runSiteJob } from './job.js';
+import { runPdfJob, pdfAnalyserFromEnv } from './pdf-job.js';
 
 /**
  * A small HTTP runner for job mode. One job per request, up to
@@ -11,6 +12,7 @@ import { jobLaunchOptions, runPageJob, runSiteJob } from './job.js';
  *
  *   POST /page  { url, settings, siteOrigin?, httpsProblem?, robotsTxt?, engines?, depth?, headers?, proxy? }
  *   POST /site  { url, settings, checks?, sitemapCap? }
+ *   POST /pdf   { url, settings, etag?, lastModified?, md5? }   (501 unless VITAL_PDF_CHECKER is set)
  *   GET  /health
  *
  * Listens on 127.0.0.1 unless VITAL_JOB_HOST says otherwise. When
@@ -23,6 +25,7 @@ const PORT = parseInt(process.env.VITAL_JOB_PORT ?? '7810', 10);
 const HOST = process.env.VITAL_JOB_HOST ?? '127.0.0.1';
 const TOKEN = process.env.VITAL_JOB_TOKEN ?? '';
 const MAX_BODY = 1_000_000;
+const ANALYSE_PDF = pdfAnalyserFromEnv();
 const RECYCLE_AFTER = parseInt(process.env.VITAL_JOB_RECYCLE_AFTER ?? '200', 10);
 
 const slots = Array.from({ length: SLOTS }, () => ({ busy: false, browser: null, jobs: 0 }));
@@ -74,9 +77,10 @@ function readBody(req) {
 const server = http.createServer(async (req, res) => {
   if (!authorised(req)) return send(res, 401, { error: 'unauthorised' });
   if (req.method === 'GET' && req.url === '/health') {
-    return send(res, 200, { slots: SLOTS, busy: slots.filter((s) => s.busy).length, done, failed });
+    return send(res, 200, { slots: SLOTS, busy: slots.filter((s) => s.busy).length, done, failed, pdf: !!ANALYSE_PDF });
   }
-  if (req.method !== 'POST' || (req.url !== '/page' && req.url !== '/site')) return send(res, 404, { error: 'not found' });
+  if (req.method !== 'POST' || !['/page', '/site', '/pdf'].includes(req.url)) return send(res, 404, { error: 'not found' });
+  if (req.url === '/pdf' && !ANALYSE_PDF) return send(res, 501, { error: 'no PDF checker on this runner' });
 
   let body;
   try { body = await readBody(req); } catch (e) { return send(res, 400, { error: e.message }); }
@@ -89,6 +93,8 @@ const server = http.createServer(async (req, res) => {
   try {
     const result = req.url === '/site'
       ? await runSiteJob({ url: body.url, settings: body.settings ?? {}, checks: body.checks, sitemapCap: body.sitemapCap ?? 0 })
+      : req.url === '/pdf'
+      ? await runPdfJob({ url: body.url, settings: body.settings ?? {}, etag: body.etag ?? null, lastModified: body.lastModified ?? null, md5: body.md5 ?? null, analyse: ANALYSE_PDF })
       : await runPageJob({
         browser: await browserFor(slot),
         url: body.url,

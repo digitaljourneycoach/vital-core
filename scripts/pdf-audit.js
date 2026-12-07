@@ -16,13 +16,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { loadConfig } from '../src/lib/config.js';
 import { loadResourceLedger } from '../src/lib/resource-ledger.js';
 import { loadPdfLedger, savePdfLedger, pdfQueue, mergeResult } from '../src/lib/pdf-audit.js';
 import { fetchPdf } from '../src/lib/pdf-fetch.js';
 import { fetchRobots } from '../src/lib/robots.js';
+import { pythonAnalyser } from '../src/lib/pdf-analyser.js';
 
 const sameHost = (a, b) => a.replace(/^www\./, '') === b.replace(/^www\./, '');
 
@@ -126,28 +127,6 @@ export async function runSite(site, ledger, { analyse, tmpDir, deadline = Infini
     });
   }
   return counts;
-}
-
-function pythonAnalyser(checkerDir, python) {
-  return (files, site) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-audit-io-'));
-    try {
-      const input = path.join(dir, 'files.json');
-      const output = path.join(dir, 'results.json');
-      fs.writeFileSync(input, JSON.stringify(files));
-      const r = spawnSync(python, [
-        path.join(checkerDir, 'scripts', 'analyse_files.py'),
-        '--input', input,
-        '--output', output,
-        '--per-file-timeout', String(site.perFileTimeout),
-        '--max-file-size', String(site.maxFileMb),
-      ], { stdio: ['ignore', 'inherit', 'inherit'], timeout: (site.perFileTimeout + 30) * 1000 * files.length });
-      if (r.status !== 0) throw new Error(`analyse_files.py exited with ${r.status ?? r.signal}`);
-      return JSON.parse(fs.readFileSync(output, 'utf8')).results;
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  };
 }
 
 function checkerRef(checkerDir) {
