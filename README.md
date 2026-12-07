@@ -303,6 +303,26 @@ The project provides a GitHub repository template, but deploying a new instance 
 
 See the [Deployment Guide](docs-internal/DEPLOYMENT.md) for setup instructions and [Deployment Models and Optional Profiles](config/profiles/README.md) for the rationale behind independent installations.
 
+### Job mode (one page at a time)
+
+A service that paces many sites itself can call VITAL one page at a time
+instead of running the crawl loop. Job mode runs the same audit code as
+`scan.js` and returns the same page record, plus the same-site links it
+found; the caller owns ordering, pacing, retries and storage.
+
+```bash
+npm run job -- --url https://www.example.gov.uk/ --settings site.yml --engines axe,alfa --site
+VITAL_JOB_SLOTS=2 VITAL_JOB_TOKEN=... npm run job:server   # POST /page, POST /site, GET /health
+# VITAL_BROWSER_CHANNEL=chrome uses an installed Chrome; VITAL_CHROMIUM_PATH a given binary
+```
+
+Settings use the same keys as a target in `config/targets.yml` (for
+example a UK caller sets `finding_policy.conformance.legal_baseline` to
+PSBAR 2018 and `spelling_locale: en-GB`). The server binds to 127.0.0.1,
+runs up to `VITAL_JOB_SLOTS` jobs with one browser per slot, answers 503
+when busy, and gives every job a fresh browser context, so no cookies
+carry over. See `src/job.js`.
+
 ### Local development
 
 You need Node.js 22 or newer, npm, and a browser supported by Playwright.

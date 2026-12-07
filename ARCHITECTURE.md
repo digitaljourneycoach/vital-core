@@ -79,6 +79,19 @@ Because coverage accumulates across the week, a large site is sampled a
 few hundred pages at a time over many short, low-impact runs instead of
 hammered all at once.
 
+### Job mode beside the scan
+
+`src/scan.js` owns the crawl: state, batches, discovery and files.
+Everything it does to one loaded page lives in `src/lib/page-audit.js`
+(`attachCollectors()` + `auditLoadedPage()`), and `src/job.js` calls the
+same function for one URL handed in by another system. So a job record and
+a scan record for the same page match (`tests/e2e.mjs` checks this).
+`runSiteJob()` does the once-per-site work (canonical origin, robots.txt,
+security headers, public-interest checks); `runPageJob()` audits one page
+in a fresh browser context and returns the record and its links. It keeps
+no state and writes nothing unless given a screenshots directory.
+`src/job-cli.js` and `src/job-server.js` are thin wrappers.
+
 ### Sampling
 
 Most engines don't run on every page — each has a **weekly coverage
