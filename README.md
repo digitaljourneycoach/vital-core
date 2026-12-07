@@ -312,7 +312,8 @@ found; the caller owns ordering, pacing, retries and storage.
 
 ```bash
 npm run job -- --url https://www.example.gov.uk/ --settings site.yml --engines axe,alfa --site
-VITAL_JOB_SLOTS=2 VITAL_JOB_TOKEN=... npm run job:server   # POST /page, POST /site, GET /health
+VITAL_JOB_SLOTS=2 VITAL_JOB_TOKEN=... npm run job:server   # POST /page, POST /site, POST /pdf, GET /health
+# VITAL_PDF_CHECKER=/opt/pdf-crawler (a pdf-crawler checkout at PDF_CRAWLER_REF) turns on POST /pdf
 # VITAL_BROWSER_CHANNEL=chrome uses an installed Chrome; VITAL_CHROMIUM_PATH a given binary
 ```
 
@@ -322,6 +323,11 @@ PSBAR 2018 and `spelling_locale: en-GB`). The server binds to 127.0.0.1,
 runs up to `VITAL_JOB_SLOTS` jobs with one browser per slot, answers 503
 when busy, and gives every job a fresh browser context, so no cookies
 carry over. See `src/job.js`.
+
+`POST /pdf` checks one of the site's own PDFs with pdf-crawler. The caller
+sends back the ETag, Last-Modified and MD5 it kept from last time, so an
+unchanged PDF costs one conditional request and no analysis. Only the
+compact result is returned; the download is deleted (`src/pdf-job.js`).
 
 ### Local development
 
