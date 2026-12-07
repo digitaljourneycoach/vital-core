@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import YAML from 'yaml';
 import { chromium } from 'playwright';
-import { runPageJob, runSiteJob } from './job.js';
+import { jobLaunchOptions, runPageJob, runSiteJob } from './job.js';
 
 // Usage: npm run job -- --url <url> [--settings file.yml|json] [--engines axe,alfa] [--site] [--fetch-url <url>]
 const args = parseArgs(process.argv.slice(2));
@@ -15,7 +15,7 @@ const engines = typeof args.engines === 'string' ? args.engines.split(',').map((
 
 const out = {};
 if (args.site) out.site = await runSiteJob({ url: args.url, settings });
-const browser = await chromium.launch({ args: ['--disable-dev-shm-usage'] });
+const browser = await chromium.launch(jobLaunchOptions());
 try {
   out.page = await runPageJob({
     browser,

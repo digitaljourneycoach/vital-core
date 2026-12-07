@@ -27,6 +27,18 @@ const LINKS_CAP = 1000;
 
 // Settings use the same keys as a target in config/targets.yml, so they are
 // validated and defaulted the same way: this fleet's `defaults` fill gaps.
+/**
+ * Browser launch options for job mode. A host whose Playwright browser
+ * download is unreliable can use an installed Chrome instead
+ * (VITAL_BROWSER_CHANNEL=chrome) or a given binary (VITAL_CHROMIUM_PATH).
+ */
+export function jobLaunchOptions(env = process.env) {
+  const options = { args: ['--disable-dev-shm-usage'] };
+  if (env.VITAL_CHROMIUM_PATH) options.executablePath = env.VITAL_CHROMIUM_PATH;
+  else if (env.VITAL_BROWSER_CHANNEL) options.channel = env.VITAL_BROWSER_CHANNEL;
+  return options;
+}
+
 export function resolveJobTarget(settings = {}, { rawYaml } = {}) {
   const raw = rawYaml ?? fs.readFileSync(path.join(DIRS.config, 'targets.yml'), 'utf8');
   const cfg = YAML.parse(raw) ?? {};

@@ -313,6 +313,7 @@ found; the caller owns ordering, pacing, retries and storage.
 ```bash
 npm run job -- --url https://www.example.gov.uk/ --settings site.yml --engines axe,alfa --site
 VITAL_JOB_SLOTS=2 VITAL_JOB_TOKEN=... npm run job:server   # POST /page, POST /site, GET /health
+# VITAL_BROWSER_CHANNEL=chrome uses an installed Chrome; VITAL_CHROMIUM_PATH a given binary
 ```
 
 Settings use the same keys as a target in `config/targets.yml` (for

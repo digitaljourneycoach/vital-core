@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { chromium } from 'playwright';
-import { resolveJobTarget, runPageJob } from '../../src/job.js';
+import { jobLaunchOptions, resolveJobTarget, runPageJob } from '../../src/job.js';
 
 const YAML_FIXTURE = `defaults:
   delay_ms: 0
@@ -23,7 +23,7 @@ let base;
 const routes = new Map();
 
 before(async () => {
-  browser = await chromium.launch();
+  browser = await chromium.launch(jobLaunchOptions());
   server = http.createServer((req, res) => {
     const r = routes.get(req.url.split('?')[0]);
     if (!r) { res.writeHead(404, { 'content-type': 'text/html' }); res.end('<!doctype html><title>nf</title>'); return; }
@@ -106,4 +106,12 @@ test('each job starts with no cookies from the last one', async () => {
   await job('/echo', { engines: [] });
   assert.equal(cookieOnEcho, '');
   assert.ok(orig);
+});
+
+test('launch options use a given browser binary, else an installed channel', () => {
+  assert.deepEqual(jobLaunchOptions({}).args, ['--disable-dev-shm-usage']);
+  assert.equal(jobLaunchOptions({ VITAL_BROWSER_CHANNEL: 'chrome' }).channel, 'chrome');
+  const both = jobLaunchOptions({ VITAL_BROWSER_CHANNEL: 'chrome', VITAL_CHROMIUM_PATH: '/opt/x' });
+  assert.equal(both.executablePath, '/opt/x');
+  assert.equal(both.channel, undefined);
 });

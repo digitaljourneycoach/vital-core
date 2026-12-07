@@ -2,7 +2,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { chromium } from 'playwright';
-import { runPageJob, runSiteJob } from './job.js';
+import { jobLaunchOptions, runPageJob, runSiteJob } from './job.js';
 
 /**
  * A small HTTP runner for job mode. One job per request, up to
@@ -35,7 +35,7 @@ async function browserFor(slot) {
     slot.browser = null;
   }
   if (!slot.browser || !slot.browser.isConnected()) {
-    slot.browser = await chromium.launch({ args: ['--disable-dev-shm-usage'] });
+    slot.browser = await chromium.launch(jobLaunchOptions());
     slot.jobs = 0;
   }
   slot.jobs++;
