@@ -244,6 +244,13 @@ try {
   assert(sc.consent_handling?.choice === 'reject' && sc.consent_handling.pages_by_state.after_decision > 0, 'summary records consent handling by state');
   assert(w1.pageFamilies && w1.pageFamilies.families[0].url_count >= PAGES && w1.pageFamilies.urls_total === w1.pagesScanned, 'page family counts cover the numbered pages without changing the URL total');
   assert(w1.sustainability && w1.sustainability.medianBytes > 0, 'sustainability metrics recorded');
+  // Job mode: one page through the same audit code returns a record shaped like the scan's.
+  const job = JSON.parse(run('src/job-cli.js', ['--url', `http://localhost:${PORT}/`, '--engines', 'axe,alfa', '--site'], '2026-W23'));
+  const scanHome = w1Pages.find((r) => new URL(r.url).pathname === '/');
+  assert(job.page.outcome === 'ok' && job.page.record?.axe && job.page.record?.alfa, `job mode audits one page with the engines asked for (got ${job.page.outcome})`);
+  const missingKeys = ['url', 'status', 'axe', 'alfa'].filter((k) => !(k in job.page.record) || !(k in scanHome));
+  assert(missingKeys.length === 0 && Object.keys(job.page.record.axe.violations).sort().join() === Object.keys(scanHome.axe.violations).sort().join(), `job record matches the scan record for the same page (missing: ${missingKeys.join(', ') || 'none'})`);
+  assert(job.page.links.sameSite.length > 0 && job.site.canonical.origin, 'job mode returns same-site links and the site check');
   const w1PageFiles = fs.readdirSync(path.join(SANDBOX, 'data', 'localhost', '2026-W23', 'pages')).filter((f) => f.endsWith('.json'));
   const w1Page = JSON.parse(fs.readFileSync(path.join(SANDBOX, 'data', 'localhost', '2026-W23', 'pages', w1PageFiles[0]), 'utf8'));
   assert(w1Page.sustainability.measurement.schema_version === 'sustainability-measurement/1', 'page records carry measurement provenance');

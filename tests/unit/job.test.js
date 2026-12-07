@@ -1,0 +1,109 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { chromium } from 'playwright';
+import { resolveJobTarget, runPageJob } from '../../src/job.js';
+
+const YAML_FIXTURE = `defaults:
+  delay_ms: 0
+  nav_timeout_ms: 15000
+  networkidle_cap_ms: 500
+  settle_delay_ms: 0
+  max_crawl_depth: 4
+  user_agent: "vital-job-test/0.1"
+sampling:
+  axe: 100
+  alfa: 0
+targets: []
+`;
+
+let browser;
+let server;
+let base;
+const routes = new Map();
+
+before(async () => {
+  browser = await chromium.launch();
+  server = http.createServer((req, res) => {
+    const r = routes.get(req.url.split('?')[0]);
+    if (!r) { res.writeHead(404, { 'content-type': 'text/html' }); res.end('<!doctype html><title>nf</title>'); return; }
+    res.writeHead(r.status ?? 200, { 'content-type': r.type ?? 'text/html; charset=utf-8', ...(r.headers ?? {}) });
+    res.end(r.body ?? '');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${server.address().port}`;
+  routes.set('/', { body: `<!doctype html><html lang="en"><title>Home</title><main><h1>Home</h1>
+    <img src="/x.png"><a href="/about">About</a> <a href="/search?q=1">Search</a>
+    <a href="https://elsewhere.example/page">Out</a> <a href="mailto:a@b.c">Mail</a></main></html>` });
+  routes.set('/about', { body: '<!doctype html><html lang="en"><title>About</title><main><h1>About</h1></main></html>' });
+  routes.set('/old', { status: 301, headers: { location: '/about' } });
+  routes.set('/blocked', { status: 403, headers: { 'cf-mitigated': 'challenge' }, body: '<!doctype html><title>Just a moment</title>' });
+  routes.set('/doc', { type: 'application/pdf', body: '%PDF-1.4' });
+});
+
+after(async () => {
+  await browser?.close();
+  if (server) await new Promise((resolve) => server.close(resolve));
+});
+
+const settings = () => ({ domain: '127.0.0.1', url_exclude: ['/search'] });
+const job = (path, extra = {}) => runPageJob({ browser, url: `${base}${path}`, settings: settings(), siteOrigin: base, rawYaml: YAML_FIXTURE, ...extra });
+
+test('settings default to the fleet defaults and accept a UK legal baseline', () => {
+  const plain = resolveJobTarget({ domain: 'example.gov.uk' }, { rawYaml: YAML_FIXTURE }).target;
+  assert.equal(plain.spelling_locale, 'en-US');
+  assert.equal(plain.user_agent, 'vital-job-test/0.1');
+  const uk = resolveJobTarget({
+    domain: 'example.gov.uk',
+    spelling_locale: 'en-GB',
+    finding_policy: { conformance: { standard: 'WCAG', version: '2.2', level: 'AA', legal_baseline: { name: 'PSBAR 2018', version: '2.1', level: 'AA' } } },
+  }, { rawYaml: YAML_FIXTURE }).target;
+  assert.equal(uk.spelling_locale, 'en-GB');
+  assert.equal(uk.findingPolicy.conformance.legal_baseline.name, 'PSBAR 2018');
+  assert.throws(() => resolveJobTarget({}, { rawYaml: YAML_FIXTURE }), /domain/);
+});
+
+test('a page job returns a scan-shaped record and filtered links', async () => {
+  const r = await job('/', { engines: ['axe'] });
+  assert.equal(r.outcome, 'ok');
+  for (const key of ['pageId', 'url', 'week', 'runId', 'scannedAt', 'status', 'depth', 'axe']) assert.ok(key in r.record, key);
+  assert.equal(r.record.status, 200);
+  assert.ok(r.record.axe.violationCount > 0, 'image without alt is found');
+  assert.equal(r.record.alfa, undefined, 'only the engines asked for run');
+  assert.deepEqual(r.links.sameSite, [`${base}/about`]);
+  assert.ok(r.links.all.includes('https://elsewhere.example/page'));
+  assert.ok(!r.links.all.some((u) => u.startsWith('mailto:')));
+});
+
+test('a redirect within the site is audited under the landing URL', async () => {
+  const r = await job('/old', { engines: ['axe'] });
+  assert.equal(r.outcome, 'redirect');
+  assert.deepEqual(r.redirect, { from: `${base}/old`, to: `${base}/about` });
+  assert.equal(r.record.url, `${base}/about`);
+});
+
+test('a firewall challenge is blocked, never audited', async () => {
+  const r = await job('/blocked', { engines: ['axe'] });
+  assert.equal(r.outcome, 'blocked');
+  assert.equal(r.record.status, 403);
+  assert.ok(r.record.blocked);
+  assert.equal(r.record.axe, undefined);
+});
+
+test('non-HTML, excluded and robots-disallowed URLs are not loaded', async () => {
+  assert.equal((await job('/doc')).outcome, 'non-html');
+  assert.equal((await job('/search?q=2')).outcome, 'url-filtered');
+  assert.equal((await job('/about', { robotsTxt: 'User-agent: *\nDisallow: /about' })).outcome, 'robots');
+});
+
+test('each job starts with no cookies from the last one', async () => {
+  routes.set('/set', { headers: { 'set-cookie': 'seen=1; Path=/' }, body: '<!doctype html><html lang="en"><title>Set</title></html>' });
+  routes.set('/echo', { body: '<!doctype html><html lang="en"><title>Echo</title></html>' });
+  let cookieOnEcho = 'unset';
+  const orig = routes.get('/echo');
+  server.prependListener('request', (req) => { if (req.url === '/echo') cookieOnEcho = req.headers.cookie ?? ''; });
+  await job('/set', { engines: [] });
+  await job('/echo', { engines: [] });
+  assert.equal(cookieOnEcho, '');
+  assert.ok(orig);
+});

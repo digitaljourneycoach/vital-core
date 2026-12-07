@@ -7,6 +7,8 @@
   "scripts": {
     "prepare": "git config core.hooksPath .githooks || true",
     "scan": "node src/scan.js",
+    "job": "node src/job-cli.js",
+    "job:server": "node src/job-server.js",
     "aggregate": "node src/aggregate.js",
     "comment": "node src/issue-comment.js",
     "prune": "node src/prune.js",

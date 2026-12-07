@@ -19,25 +19,9 @@ import { shouldStopForBlocks, blockBackoffMs, BLOCK_COOLDOWN_WEEKS } from './lib
 import { loadPriorityUrls } from './lib/top-tasks.js';
 import { pageFingerprint } from './lib/page-records.js';
 import { syncObservationsFromState } from './lib/observations.js';
-import { runAxe } from './engines/axe.js';
-import { attachElementEvidence } from './lib/element-evidence.js';
-import { capturePageScreenshot } from './lib/screenshots.js';
-import { runComponentObservation, annotateComponentExamples } from './engines/component-observation.js';
+import { attachCollectors, auditLoadedPage } from './lib/page-audit.js';
 import { runConsentAction } from './engines/consent-action.js';
-import { runAlfa } from './engines/alfa.js';
-import { runPlainLanguage } from './engines/plain-language.js';
-import { runDeprecatedHtml } from './engines/deprecated-html.js';
-import { runResources } from './engines/resources.js';
-import { runImages, createImageCollector } from './engines/images.js';
-import { runStandards } from './engines/standards.js';
-import { runSecurity } from './engines/security.js';
-import { runPublicInterest } from './engines/public-interest.js';
-import { runOfflineResilience } from './engines/offline-resilience.js';
-import { runTech } from './engines/tech.js';
 import { createLighthouseRunner } from './engines/lighthouse.js';
-import { createSustainabilityCollector } from './engines/sustainability.js';
-import { createThirdPartyCollector } from './engines/third-party.js';
-import { createPerformanceResourceCollector } from './engines/performance-resources.js';
 
 /**
  * One scan run for one domain. Designed to be boring:
@@ -247,13 +231,9 @@ const STATE_SAVE_EVERY = 25;
 let sincePersist = 0;
 let processedPages = 0;
 
-// Security and public-interest are origin-level checks (headers, TLD,
-// security.txt, a11y statement, etc.) — identical for every page in a run,
-// so compute each once on first use and reuse it rather than re-fetching
-// the same origin-level requests per sampled page.
-let securityResult;
-let publicInterestResult;
-let offlineResilienceResult;
+// Origin-level results (security, public interest, offline resilience) are
+// the same for every page in a run: fetched once, on first use.
+const originCache = {};
 
 for (const item of batch) {
   if (processedPages > 0 && processedPages % 10 === 0) {
@@ -326,13 +306,7 @@ for (const item of batch) {
   }
 
   const page = await context.newPage();
-  const sustain = runs('sustainability') ? createSustainabilityCollector(page) : null;
-  const imgCollector = runs('images') ? createImageCollector(page) : null;
-  // Third-party collector must be attached before navigation so it sees every
-  // response (like sustainability). Keyed on the page's canonical URL so
-  // same-site subdomains are classified first-party.
-  const thirdParty = runs('third-party') ? createThirdPartyCollector(page, item.url) : null;
-  const perfResources = runs('performance-resources') ? createPerformanceResourceCollector(page, item.url) : null;
+  const collectors = attachCollectors(page, item.url, runs);
 
   try {
     const response = await page.goto(fetchUrl, { waitUntil: 'load' });
@@ -434,132 +408,40 @@ for (const item of batch) {
       depth: item.depth,
     };
 
-    // Measure page weight from the page load itself — BEFORE running the
-    // audit engines. The audits (Alfa's DOM serialization, axe injection,
-    // any lazy content they trigger) generate their own network traffic;
-    // collecting after them would conflate audit activity with the real
-    // page weight and couple the number to which engines happened to run.
-    if (sustain) { record.sustainability = await sustain.collect(); mark('sustainability'); }
-    // Same loaded page: no second navigation. Collect before audits so audit
-    // traffic cannot inflate the Resource Timing inventory.
-    if (perfResources) { record.performanceResources = await perfResources.collect(); mark('performance-resources'); }
+    const hrefs = await auditLoadedPage({
+      page,
+      response,
+      record,
+      runs,
+      mark,
+      target,
+      siteOrigin,
+      canonical,
+      browser,
+      originCache,
+      collectors,
+      lighthouse,
+      stableCohort: Boolean(item.stableCohort),
+      screenshots: screenshotsEnabled ? {
+        enabled: true,
+        config: screenshotConfig,
+        dir: path.join(DIRS.data, target.key, week, 'screenshots'),
+        canTake: () => screenshotsTaken < screenshotConfig.max_per_run,
+        taken: (shot, shotPath) => {
+          if (shot.available) {
+            screenshotsTaken++;
+            runLog.screenshots.captured = screenshotsTaken;
+            log(`screenshot ${shotPath} ${shot.width}x${shot.height}${shot.full_page ? '' : ' (viewport)'} ${Math.round(shot.bytes / 1024)}KB`);
+          } else {
+            log(`screenshot unavailable ${shotPath}: ${shot.reason}`);
+          }
+        },
+      } : null,
+      log,
+      logMemory,
+    });
 
-    if (status >= 200 && status < 400 && (response?.headers()['content-type'] ?? '').includes('html')) {
-      // Best-effort and read-only: taken before the audits so it describes the page as loaded.
-      if (target.componentSignatures?.length) {
-        try { record.componentObservation = await runComponentObservation(page, target.componentSignatures); } catch { /* observation must never fail a page */ }
-      }
-      if (runs('axe')) {
-        record.axe = await runAxe(page);
-        mark('axe');
-        // Element + semantic evidence is collected once here, while the page is
-        // open, and rides along with the same capped examples every report, API
-        // and export already reads. A failure must not fail the page.
-        try {
-          await attachElementEvidence(page, record.axe);
-        } catch (error) {
-          record.axe.element_evidence = {
-            status: 'unavailable',
-            reason: `collection-failed: ${String(error?.message ?? error).slice(0, 120)}`,
-          };
-        }
-        if (target.componentSignatures?.length) {
-          try { await annotateComponentExamples(page, target.componentSignatures, record.axe); } catch { /* best effort */ }
-        }
-      }
-      if (runs('alfa')) {
-        logMemory(`before alfa ${urlPath}`);
-        record.alfa = await runAlfa(page);
-        mark('alfa');
-        logMemory(`after alfa ${urlPath}`);
-      }
-      if (runs('plain-language')) { record.plainLanguage = await runPlainLanguage(page, { extraAllowlist: target.spelling_allowlist ?? [], spellingLocale: target.spelling_locale }); mark('plain-language'); }
-      if (runs('deprecated-html')) { record.deprecatedHtml = await runDeprecatedHtml(page); mark('deprecated-html'); }
-      if (runs('resources')) {
-        record.resources = await runResources(page, recUrl);
-        mark('resources');
-        logMemory(`after resources ${urlPath}`);
-      }
-      if (imgCollector) {
-        const imgs = await runImages(page, recUrl);
-        record.images = { ...imgs, images: imgCollector.collect(imgs.images) };
-        mark('images');
-        logMemory(`after images ${urlPath}`);
-      }
-      if (runs('standards')) { record.standards = await runStandards(page); mark('standards'); }
-      // Security is per-origin (headers/TLD/security.txt), so check it only
-      // when this page is in the sample; aggregate keeps the latest result.
-      if (runs('security')) {
-        securityResult ??= await runSecurity(siteOrigin, target.user_agent, target.nav_timeout_ms, { httpsProblem: canonical.httpsProblem, governmentDomains: target.governmentDomains });
-        record.security = securityResult;
-        mark('security');
-      }
-      if (runs('public-interest')) {
-        publicInterestResult ??= await runPublicInterest(siteOrigin, target.domain, target.user_agent);
-        record.publicInterest = publicInterestResult;
-        mark('public-interest');
-      }
-      // Offline/network resilience: opt-in cost (own browser context + up
-      // to 2 navigations), so it defaults off via sampling rate 0 unless a
-      // target explicitly enables it in config/targets.yml.
-      if (runs('offline-resilience')) {
-        offlineResilienceResult ??= await runOfflineResilience(browser, siteOrigin, target.user_agent, target.nav_timeout_ms);
-        record.offlineResilience = offlineResilienceResult;
-        mark('offline-resilience');
-      }
-      // Tech detection: identify CMS, frameworks, CDNs, analytics.
-      // Runs on a small sample (default 10%) because the tech stack doesn't
-      // change page-to-page; aggregate merges all detections for the week
-      // into a unified result for the tech page.
-      if (runs('tech')) {
-        const pageHeaders = (await response?.allHeaders?.()) ?? {};
-        record.tech = await runTech(page, pageHeaders);
-        mark('tech');
-      }
-
-      // Third-party resource/JS cost: collected from the page's own network
-      // and Resource Timing, before navigating away. Audit traffic shares the
-      // page's origin so it doesn't add third-party origins.
-      if (thirdParty) { record.thirdParty = await thirdParty.collect(); mark('third-party'); }
-
-      // Lighthouse: only when this page is in lighthouse's sample AND its
-      // own Chrome launched. The sample rate keeps the (slow) audit count
-      // proportional to the week's pages.
-      if (lighthouse?.available && (item.stableCohort || runs('lighthouse'))) {
-        const lh = await lighthouse.audit(recUrl);
-        if (lh) {
-          record.lighthouse = lh;
-          mark('lighthouse');
-          log(`lighthouse ${urlPath} perf:${lh.scores.performance ?? '-'} a11y:${lh.scores.accessibility ?? '-'} seo:${lh.scores.seo ?? '-'}`);
-        }
-      }
-
-      // One historical screenshot per page with findings (never per violation).
-      // Capture while the page is open, before link discovery changes nothing
-      // visually; the full-page image is bounded and can be masked.
-      if (screenshotsEnabled && screenshotsTaken < screenshotConfig.max_per_run
-        && ((record.axe?.violationCount ?? 0) > 0 || (record.alfa?.failedCount ?? 0) > 0)) {
-        const shot = await capturePageScreenshot(page, {
-          dir: path.join(DIRS.data, target.key, week, 'screenshots'),
-          fileBase: recId,
-          config: screenshotConfig,
-        });
-        record.screenshot = shot;
-        if (shot.available) {
-          screenshotsTaken++;
-          runLog.screenshots.captured = screenshotsTaken;
-          log(`screenshot ${urlPath} ${shot.width}x${shot.height}${shot.full_page ? '' : ' (viewport)'} ${Math.round(shot.bytes / 1024)}KB`);
-        } else {
-          log(`screenshot unavailable ${urlPath}: ${shot.reason}`);
-        }
-      }
-
-      // Extract links once; use them for discovery (same-host,
-      // depth-capped) and, if enabled, for link checking (all links).
-      const hrefs = await page.evaluate(() =>
-        Array.from(document.querySelectorAll('a[href]'), (a) => a.getAttribute('href'))
-      );
-
+    if (hrefs) {
       // Discovery: same-host only, depth-capped, URL-filtered.
       if (item.depth < target.max_crawl_depth) {
         let added = 0;

@@ -1,0 +1,241 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import YAML from 'yaml';
+import { loadConfig, DIRS } from './lib/config.js';
+import { normalizeUrl, pageId, buildUrlFilter } from './lib/urls.js';
+import { resolveCanonicalOrigin } from './lib/canonical.js';
+import { detectBlock } from './lib/access.js';
+import { cookieNames } from './lib/probe.js';
+import { isoWeek } from './lib/week.js';
+import { parseRobots } from './lib/robots.js';
+import { discoverFromSitemaps } from './lib/sitemap.js';
+import { ratesFor, shouldRun } from './lib/sampling.js';
+import { attachCollectors, auditLoadedPage } from './lib/page-audit.js';
+import { runSecurity } from './engines/security.js';
+import { runPublicInterest } from './engines/public-interest.js';
+
+/**
+ * Job mode: check one page (or one site's origin-level facts) for a caller
+ * that does its own ordering, pacing, retries and storage. The page record
+ * is the one scan.js writes, built by the same code (src/lib/page-audit.js).
+ * Nothing is kept between calls and nothing is written unless the caller
+ * asks for screenshots and names a directory.
+ */
+
+const LINKS_CAP = 1000;
+
+// Settings use the same keys as a target in config/targets.yml, so they are
+// validated and defaulted the same way: this fleet's `defaults` fill gaps.
+export function resolveJobTarget(settings = {}, { rawYaml } = {}) {
+  const raw = rawYaml ?? fs.readFileSync(path.join(DIRS.config, 'targets.yml'), 'utf8');
+  const cfg = YAML.parse(raw) ?? {};
+  const { domain, sampling, ...rest } = settings;
+  if (!domain) throw new Error('Job settings need a domain.');
+  const config = loadConfig(YAML.stringify({ ...cfg, sampling: { ...(cfg.sampling ?? {}), ...(sampling ?? {}) }, targets: [{ domain, ...rest }] }));
+  return { config, target: config.targets[0] };
+}
+
+function engineGate({ engines, config, target, id, week }) {
+  if (Array.isArray(engines)) {
+    const set = new Set(engines);
+    return (engine) => set.has(engine);
+  }
+  const rates = ratesFor(config, target);
+  return (engine) => shouldRun(engine, id, week, rates[engine]);
+}
+
+function originOf(url) {
+  const u = new URL(url);
+  return `${u.protocol}//${u.host}`;
+}
+
+async function fetchText(url, userAgent, timeoutMs) {
+  try {
+    const res = await fetch(url, { headers: { 'user-agent': userAgent }, signal: AbortSignal.timeout(Math.min(timeoutMs ?? 10000, 10000)) });
+    return res.ok ? await res.text() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function headContentType(url, userAgent, timeoutMs, headers) {
+  try {
+    const res = await fetch(url, { method: 'HEAD', redirect: 'follow', signal: AbortSignal.timeout(Math.min(timeoutMs ?? 15000, 15000)), headers: { ...headers, 'user-agent': userAgent } });
+    return (res.headers.get('content-type') || '').toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Once per site per run: the canonical origin, robots.txt, and the
+ * origin-level checks the caller asks for ('security', 'public-interest').
+ * `sitemapCap` > 0 also lists up to that many URLs from the sitemaps.
+ */
+export async function runSiteJob({ url, settings = {}, checks = ['security', 'public-interest'], sitemapCap = 0, rawYaml } = {}) {
+  const domain = settings.domain ?? new URL(url).hostname;
+  const { target } = resolveJobTarget({ ...settings, domain }, { rawYaml });
+  const start = url ?? `https://${target.domain}`;
+  const canonical = await resolveCanonicalOrigin(originOf(start), target.user_agent, target.nav_timeout_ms);
+  const siteOrigin = canonical.origin;
+  const robotsTxt = await fetchText(new URL('/robots.txt', siteOrigin), target.user_agent, target.nav_timeout_ms);
+  const robots = parseRobots(robotsTxt, target.user_agent);
+  const result = {
+    domain: target.domain,
+    checkedAt: new Date().toISOString(),
+    canonical,
+    robots: { rootAllowed: robots.isAllowed('/'), crawlDelay: robots.crawlDelay, text: robotsTxt.slice(0, 100_000) },
+  };
+  if (checks.includes('security')) {
+    result.security = await runSecurity(siteOrigin, target.user_agent, target.nav_timeout_ms, { httpsProblem: canonical.httpsProblem, governmentDomains: target.governmentDomains });
+  }
+  if (checks.includes('public-interest')) {
+    result.publicInterest = await runPublicInterest(siteOrigin, target.domain, target.user_agent);
+  }
+  if (sitemapCap > 0) {
+    result.sitemapUrls = await discoverFromSitemaps(siteOrigin, new URL(siteOrigin).hostname, target.user_agent, sitemapCap, target.urlIgnoreParams ?? []);
+  }
+  return result;
+}
+
+/**
+ * Check one page. `browser` is a Playwright browser the caller keeps open;
+ * each job gets a fresh context, closed afterwards, so no cookies or storage
+ * carry over. Pass `siteOrigin` (and `httpsProblem`, `robotsTxt`) from
+ * runSiteJob so pages are keyed and filtered the way scan.js keys them.
+ *
+ * Returns { outcome, url, record?, redirect?, links?, error? } where outcome
+ * is ok, blocked, redirect, non-html, robots, url-filtered, invalid,
+ * timeout or error. A redirect elsewhere on the site is audited under the
+ * landing URL and reported with `redirect: { from, to }`.
+ */
+export async function runPageJob({
+  browser,
+  url,
+  settings = {},
+  siteOrigin,
+  httpsProblem = null,
+  robotsTxt = null,
+  engines,
+  depth = 0,
+  priority = false,
+  fetchUrl,
+  runId,
+  headers,
+  proxy,
+  screenshotsDir = null,
+  lighthouse = null,
+  originCache = {},
+  rawYaml,
+} = {}) {
+  if (!browser) throw new Error('runPageJob needs a Playwright browser.');
+  const domain = settings.domain ?? new URL(url).hostname;
+  const { config, target } = resolveJobTarget({ ...settings, domain }, { rawYaml });
+  const origin = siteOrigin ?? originOf(url);
+  const host = new URL(origin).hostname;
+  const ignore = target.urlIgnoreParams ?? [];
+  const norm = normalizeUrl(url, origin, host, origin, ignore);
+  if (!norm) return { outcome: 'invalid', url };
+
+  const urlFilter = buildUrlFilter(target);
+  if (!priority && !urlFilter(norm)) return { outcome: 'url-filtered', url: norm };
+  const robots = robotsTxt != null ? parseRobots(robotsTxt, target.user_agent) : null;
+  if (robots && !robots.isAllowed(new URL(norm).pathname)) return { outcome: 'robots', url: norm };
+
+  const week = isoWeek();
+  const id = pageId(norm);
+  const jobRunId = runId ?? `job-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
+  const target_ = fetchUrl ?? norm;
+  const scannedAt = () => new Date().toISOString();
+
+  const headType = await headContentType(target_, target.user_agent, target.nav_timeout_ms, headers);
+  if (headType && !headType.includes('html') && !headType.includes('xml')) {
+    return { outcome: 'non-html', url: norm, record: { pageId: id, url: norm, week, runId: jobRunId, scannedAt: scannedAt(), status: 200, depth, nonHtml: { contentType: headType } } };
+  }
+
+  const context = await browser.newContext({
+    userAgent: target.user_agent,
+    viewport: { width: 1280, height: 800 },
+    ...(headers ? { extraHTTPHeaders: headers } : {}),
+    ...(proxy ? { proxy } : {}),
+  });
+  context.setDefaultNavigationTimeout(target.nav_timeout_ms);
+  const networkIdleCap = Math.min(parseInt(target.networkidle_cap_ms ?? 8000, 10), target.nav_timeout_ms);
+  const settleDelay = parseInt(target.settle_delay_ms ?? 1000, 10);
+
+  try {
+    const page = await context.newPage();
+    const runsFor = (pid) => engineGate({ engines, config, target, id: pid, week });
+    let runs = runsFor(id);
+    const collectors = attachCollectors(page, norm, runs);
+    const response = await page.goto(target_, { waitUntil: 'load' });
+    const status = response?.status() ?? 0;
+
+    let recId = id;
+    let recUrl = norm;
+    let redirect = null;
+    const landed = normalizeUrl(page.url(), page.url(), fetchUrl ? new URL(page.url()).hostname : host, fetchUrl ? originOf(page.url()) : origin, ignore);
+    const landedUrl = landed && fetchUrl ? landed.replace(/^https?:\/\/[^/]+/, origin) : landed;
+    if (landedUrl && landedUrl !== norm) {
+      redirect = { from: norm, to: landedUrl };
+      recUrl = landedUrl;
+      recId = pageId(landedUrl);
+      runs = runsFor(recId);
+    }
+
+    const setCookies = ((await response?.headersArray?.()) ?? [])
+      .filter((h) => h.name.toLowerCase() === 'set-cookie').map((h) => h.value);
+    const block = detectBlock({ status, headers: response?.headers() ?? {}, cookies: cookieNames(setCookies) });
+    if (block) {
+      return { outcome: 'blocked', url: recUrl, redirect, record: { pageId: recId, url: recUrl, week, runId: jobRunId, scannedAt: scannedAt(), status, depth, blocked: block } };
+    }
+
+    try { await page.waitForLoadState('networkidle', { timeout: networkIdleCap }); } catch { /* capped wait */ }
+    await page.waitForTimeout(settleDelay);
+
+    const record = { pageId: recId, url: recUrl, week, runId: jobRunId, scannedAt: scannedAt(), status, depth };
+    const hrefs = await auditLoadedPage({
+      page,
+      response,
+      record,
+      runs,
+      target,
+      siteOrigin: origin,
+      canonical: { origin, httpsProblem },
+      browser,
+      originCache,
+      collectors,
+      lighthouse,
+      screenshots: screenshotsDir ? { enabled: true, config: target.screenshots, dir: screenshotsDir, canTake: () => true, taken: () => {} } : null,
+    });
+
+    const links = { sameSite: [], all: [] };
+    if (hrefs) {
+      const same = new Set();
+      const all = new Set();
+      const base = page.url();
+      for (const href of hrefs) {
+        let abs;
+        try { abs = new URL(href, base); } catch { continue; }
+        if (abs.protocol !== 'http:' && abs.protocol !== 'https:') continue;
+        abs.hash = '';
+        const absUrl = fetchUrl ? abs.toString().replace(originOf(fetchUrl), origin) : abs.toString();
+        if (all.size < LINKS_CAP) all.add(absUrl);
+        const n = normalizeUrl(absUrl, origin, host, origin, ignore);
+        if (n && n !== recUrl && urlFilter(n) && same.size < LINKS_CAP) same.add(n);
+      }
+      links.sameSite = [...same];
+      links.all = [...all];
+    }
+    return { outcome: redirect ? 'redirect' : 'ok', url: recUrl, redirect, record, links };
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    if (/Download is starting/i.test(msg)) {
+      return { outcome: 'non-html', url: norm, record: { pageId: id, url: norm, week, runId: jobRunId, scannedAt: scannedAt(), status: 200, depth, nonHtml: { contentType: 'download' } } };
+    }
+    return { outcome: /timeout/i.test(msg) ? 'timeout' : 'error', url: norm, error: msg.slice(0, 300) };
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
