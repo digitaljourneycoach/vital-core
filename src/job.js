@@ -25,6 +25,28 @@ import { runPublicInterest } from './engines/public-interest.js';
 
 const LINKS_CAP = 1000;
 
+/**
+ * Moves a page job's screenshot into its answer as base64 JPEG
+ * (`screenshot_jpeg`), so a caller on another machine can store it, and
+ * deletes the job's screenshot directory. The record keeps the metadata
+ * (size, full page or not) that element rectangles are placed against.
+ */
+export function screenshotIntoAnswer(result, dir) {
+  try {
+    const shot = result?.record?.screenshot;
+    if (shot?.available && shot.file_name) {
+      try {
+        result.screenshot_jpeg = fs.readFileSync(path.join(dir, path.basename(shot.file_name))).toString('base64');
+      } catch {
+        result.record.screenshot = { available: false, reason: 'file-missing' };
+      }
+    }
+  } finally {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return result;
+}
+
 // Settings use the same keys as a target in config/targets.yml, so they are
 // validated and defaulted the same way: this fleet's `defaults` fill gaps.
 /**
@@ -221,6 +243,8 @@ export async function runPageJob({
       lighthouse,
       screenshots: screenshotsDir ? { enabled: true, config: target.screenshots, dir: screenshotsDir, canTake: () => true, taken: () => {} } : null,
     });
+
+    if (hrefs) record.title = (await page.title().catch(() => '')).trim().slice(0, 255);
 
     const links = { sameSite: [], all: [] };
     if (hrefs) {
