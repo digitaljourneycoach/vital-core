@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { chromium } from 'playwright';
-import { jobLaunchOptions, runPageJob, runSiteJob } from './job.js';
+import { jobLaunchOptions, runPageJob, runSiteJob, screenshotIntoAnswer } from './job.js';
 import { runPdfJob, pdfAnalyserFromEnv } from './pdf-job.js';
 
 /**
@@ -10,7 +13,9 @@ import { runPdfJob, pdfAnalyserFromEnv } from './pdf-job.js';
  * VITAL_JOB_SLOTS at once, one browser per slot reused across jobs. A request
  * past the slots is answered busy (503), never queued: the caller paces.
  *
- *   POST /page  { url, settings, siteOrigin?, httpsProblem?, robotsTxt?, engines?, depth?, headers?, proxy? }
+ *   POST /page  { url, settings, siteOrigin?, httpsProblem?, robotsTxt?, engines?, depth?, headers?, proxy?, screenshot? }
+ *               screenshot: true adds one JPEG (pages with findings only) as
+ *               base64 `screenshot_jpeg`; nothing is kept on the runner.
  *   POST /site  { url, settings, checks?, sitemapCap? }
  *   POST /pdf   { url, settings, etag?, lastModified?, md5? }   (501 unless VITAL_PDF_CHECKER is set)
  *   GET  /health
@@ -90,6 +95,7 @@ const server = http.createServer(async (req, res) => {
   if (!slot) return send(res, 503, { busy: true }, { 'retry-after': '5' });
   slot.busy = true;
   const started = Date.now();
+  const shotDir = req.url === '/page' && body.screenshot === true ? fs.mkdtempSync(path.join(os.tmpdir(), 'vital-shot-')) : null;
   try {
     const result = req.url === '/site'
       ? await runSiteJob({ url: body.url, settings: body.settings ?? {}, checks: body.checks, sitemapCap: body.sitemapCap ?? 0 })
@@ -108,7 +114,9 @@ const server = http.createServer(async (req, res) => {
         runId: body.runId,
         headers: body.headers,
         proxy: body.proxy,
+        screenshotsDir: shotDir,
       });
+    if (shotDir) screenshotIntoAnswer(result, shotDir);
     done++;
     send(res, 200, { ...result, ms: Date.now() - started });
     console.log(`${req.url} ${result.outcome ?? 'site'} ${Date.now() - started}ms`);
@@ -117,6 +125,7 @@ const server = http.createServer(async (req, res) => {
     send(res, 500, { outcome: 'error', error: String(e?.message ?? e).slice(0, 300) });
     console.log(`${req.url} error ${Date.now() - started}ms`);
   } finally {
+    if (shotDir) fs.rmSync(shotDir, { recursive: true, force: true });
     slot.busy = false;
   }
 });

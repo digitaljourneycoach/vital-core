@@ -115,3 +115,23 @@ test('launch options use a given browser binary, else an installed channel', () 
   assert.equal(both.executablePath, '/opt/x');
   assert.equal(both.channel, undefined);
 });
+
+test('screenshotIntoAnswer moves the JPEG into the answer and deletes the directory', async () => {
+  const { screenshotIntoAnswer } = await import('../../src/job.js');
+  const fsm = await import('node:fs');
+  const os = await import('node:os');
+  const p = await import('node:path');
+  const dir = fsm.mkdtempSync(p.join(os.tmpdir(), 'shot-test-'));
+  fsm.writeFileSync(p.join(dir, 'abc.jpg'), Buffer.from([1, 2, 3]));
+  const answer = screenshotIntoAnswer({ record: { screenshot: { available: true, file_name: 'abc.jpg', width: 10, height: 20 } } }, dir);
+  assert.equal(answer.screenshot_jpeg, Buffer.from([1, 2, 3]).toString('base64'));
+  assert.equal(answer.record.screenshot.width, 10);
+  assert.equal(fsm.existsSync(dir), false);
+
+  const dir2 = fsm.mkdtempSync(p.join(os.tmpdir(), 'shot-test-'));
+  const missing = screenshotIntoAnswer({ record: { screenshot: { available: true, file_name: 'gone.jpg' } } }, dir2);
+  assert.equal(missing.screenshot_jpeg, undefined);
+  assert.equal(missing.record.screenshot.available, false);
+  const none = screenshotIntoAnswer({ outcome: 'blocked' }, fsm.mkdtempSync(p.join(os.tmpdir(), 'shot-test-')));
+  assert.equal(none.screenshot_jpeg, undefined);
+});
