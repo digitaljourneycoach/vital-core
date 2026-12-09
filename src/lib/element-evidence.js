@@ -169,6 +169,26 @@ function collectElementEvidenceInPage({ selectors, maxAncestry, maxWalk, maxName
       const value = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
       return value.length >= 3 ? value.slice(0, 80) : null;
     })();
+    // Which CMS field, component and region holds the element, from the
+    // insight_core markers (data-insight-*) or Drupal's own field, paragraph
+    // and region classes. Machine names only, never page text. Lets a
+    // finding say "in the Summary field" and tell theme from content.
+    const where = (() => {
+      const marked = (name) => clip(el.closest(`[${name}]`)?.getAttribute(name) ?? null, 64);
+      const fromClass = (pattern) => {
+        for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
+          const m = typeof n.className === 'string' ? pattern.exec(n.className) : null;
+          if (m) return m[1].replace(/-/g, '_').slice(0, 64);
+        }
+        return null;
+      };
+      const out = {
+        field: marked('data-insight-field') ?? fromClass(/(?:^|\s)field--name-([a-z0-9-]+)/),
+        component: marked('data-insight-component') ?? fromClass(/(?:^|\s)paragraph--type--([a-z0-9-]+)/),
+        region: marked('data-insight-region') ?? fromClass(/(?:^|\s)region-([a-z0-9-]+)(?:\s|$)/),
+      };
+      return out.field || out.component || out.region ? out : null;
+    })();
     return {
       available: true,
       selector: clip(selector, maxSelector),
@@ -190,6 +210,7 @@ function collectElementEvidenceInPage({ selectors, maxAncestry, maxWalk, maxName
       ancestry: ancestry.slice(-maxAncestry),
       ancestry_depth: depth,
       ancestry_complete: complete,
+      where,
     };
   });
   return { context, evidence };
@@ -346,7 +367,16 @@ function boundedElement(evidence, fallbackSelector) {
     rect: boundedRect(evidence.rect),
     rect_page: boundedRect(evidence.rect_page),
     text_anchor: typeof evidence.text_anchor === 'string' ? evidence.text_anchor.slice(0, 80) : null,
+    where: boundedWhere(evidence.where),
   };
+}
+
+/** Field, component and region machine names, or null. */
+function boundedWhere(where) {
+  if (!where || typeof where !== 'object') return null;
+  const name = (v) => (typeof v === 'string' && /^[a-z0-9_]{1,64}$/.test(v) ? v : null);
+  const out = { field: name(where.field), component: name(where.component), region: name(where.region) };
+  return out.field || out.component || out.region ? out : null;
 }
 
 function boundedRect(rect) {
@@ -408,6 +438,7 @@ function cloneElement(element) {
     rect: element.rect ? { ...element.rect } : null,
     rect_page: element.rect_page ? { ...element.rect_page } : null,
     text_anchor: typeof element.text_anchor === 'string' ? element.text_anchor.slice(0, 80) : null,
+    where: element.where ? { ...element.where } : null,
   };
 }
 
