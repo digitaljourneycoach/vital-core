@@ -93,3 +93,29 @@ test('text-bearing elements keep a bounded visible text anchor', async () => {
     await browser.close();
   }
 });
+
+test('element evidence: records the CMS field, component and region holding an element', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`
+      <div class="region region-header"><a id="logo" href="/"><img id="logo-img" src="x.png"></a></div>
+      <main>
+        <div class="paragraph paragraph--type--localgov-text">
+          <div class="field field--name-localgov-text field--type-text-long"><p><img id="body-img" src="y.png"></p></div>
+        </div>
+        <div data-insight-field="field_summary" data-insight-component="callout"><img id="marked" src="z.png"></div>
+        <p><img id="bare" src="w.png"></p>
+      </main>`);
+    const examples = ['#logo-img', '#body-img', '#marked', '#bare'].map((target) => ({ target, html: '<img>' }));
+    const axe = { violations: { 'image-alt': { examples } } };
+    await attachElementEvidence(page, axe);
+    const where = axe.violations['image-alt'].examples.map((e) => e.element.where);
+    assert.deepEqual(where[0], { field: null, component: null, region: 'header' });
+    assert.deepEqual(where[1], { field: 'localgov_text', component: 'localgov_text', region: null });
+    assert.deepEqual(where[2], { field: 'field_summary', component: 'callout', region: null });
+    assert.equal(where[3], null);
+  } finally {
+    await browser.close();
+  }
+});
