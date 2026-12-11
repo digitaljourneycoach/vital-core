@@ -135,3 +135,36 @@ test('screenshotIntoAnswer moves the JPEG into the answer and deletes the direct
   const none = screenshotIntoAnswer({ outcome: 'blocked' }, fsm.mkdtempSync(p.join(os.tmpdir(), 'shot-test-')));
   assert.equal(none.screenshot_jpeg, undefined);
 });
+
+test('host headers go to their own host only, and cookies sign the page in', async () => {
+  const other = `http://localhost:${server.address().port}`;
+  routes.set('/private', { body: `<!doctype html><html lang="en"><title>Private</title><main><h1>Private</h1><img alt="" src="${other}/pixel"></main></html>` });
+  routes.set('/pixel', { type: 'image/gif', body: '' });
+  const seen = {};
+  const listener = (req) => {
+    const p = req.url.split('?')[0];
+    if (p === '/private' || p === '/pixel') seen[`${req.method} ${p} ${req.headers.host.split(':')[0]}`] = { check: req.headers['x-site-check'] ?? '', cookie: req.headers.cookie ?? '' };
+  };
+  server.prependListener('request', listener);
+  const r = await job('/private', {
+    engines: [],
+    hostHeaders: { '127.0.0.1': { 'x-site-check': 'secret', 'bad header': 'x' } },
+    cookies: [{ name: 'session', value: 'abc', domain: '127.0.0.1', path: '/' }, { name: 'nodomain', value: 'x' }],
+  });
+  server.removeListener('request', listener);
+  assert.equal(r.outcome, 'ok');
+  assert.equal(seen['GET /private 127.0.0.1'].check, 'secret');
+  assert.equal(seen['HEAD /private 127.0.0.1'].check, 'secret');
+  assert.match(seen['GET /private 127.0.0.1'].cookie, /session=abc/);
+  assert.equal(seen['GET /pixel localhost'].check, '', 'never sent to another host');
+  assert.equal(seen['GET /pixel localhost'].cookie, '');
+});
+
+test('headersForHost and cleanCookies keep only well-formed values', async () => {
+  const { headersForHost, cleanCookies } = await import('../../src/job.js');
+  assert.deepEqual(headersForHost({ 'WWW.Example.org': { 'x-a': '1', 'x b': '2', 'x-c': 3 } }, 'https://www.example.org/p'), { 'x-a': '1' });
+  assert.deepEqual(headersForHost({ 'www.example.org': { 'x-a': '1' } }, 'https://cdn.example.org/p'), {});
+  assert.deepEqual(headersForHost(null, 'https://x.org/'), {});
+  const jar = cleanCookies([{ name: 'a', value: 'b', domain: '.example.org', sameSite: 'Weird', httpOnly: true }, { name: 'x', value: 'y' }, 'nope']);
+  assert.deepEqual(jar, [{ name: 'a', value: 'b', domain: '.example.org', path: '/', httpOnly: true, secure: false, sameSite: 'Lax' }]);
+});

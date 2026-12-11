@@ -93,6 +93,40 @@ async function fetchText(url, userAgent, timeoutMs) {
   }
 }
 
+/**
+ * Headers meant for one host only, such as a CDN's bot bypass token or a
+ * site's own check token. Unlike `headers`, which go with every request the
+ * page makes, these never reach a third party.
+ */
+export function headersForHost(hostHeaders, url) {
+  if (!hostHeaders || typeof hostHeaders !== 'object') return {};
+  let host;
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return {}; }
+  for (const [name, value] of Object.entries(hostHeaders)) {
+    if (name.toLowerCase() === host && value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).filter(([k, v]) => /^[A-Za-z0-9-]+$/.test(k) && typeof v === 'string'));
+    }
+  }
+  return {};
+}
+
+/** Playwright cookies for a signed-in check, each tied to its own domain. */
+export function cleanCookies(cookies) {
+  if (!Array.isArray(cookies)) return [];
+  return cookies
+    .filter((c) => c && typeof c.name === 'string' && typeof c.value === 'string' && typeof c.domain === 'string' && c.domain)
+    .map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: typeof c.path === 'string' ? c.path : '/',
+      ...(typeof c.expires === 'number' ? { expires: c.expires } : {}),
+      httpOnly: c.httpOnly === true,
+      secure: c.secure === true,
+      sameSite: ['Strict', 'Lax', 'None'].includes(c.sameSite) ? c.sameSite : 'Lax',
+    }));
+}
+
 async function headContentType(url, userAgent, timeoutMs, headers) {
   try {
     const res = await fetch(url, { method: 'HEAD', redirect: 'follow', signal: AbortSignal.timeout(Math.min(timeoutMs ?? 15000, 15000)), headers: { ...headers, 'user-agent': userAgent } });
@@ -157,6 +191,8 @@ export async function runPageJob({
   fetchUrl,
   runId,
   headers,
+  hostHeaders,
+  cookies,
   proxy,
   screenshotsDir = null,
   lighthouse = null,
@@ -183,7 +219,8 @@ export async function runPageJob({
   const target_ = fetchUrl ?? norm;
   const scannedAt = () => new Date().toISOString();
 
-  const headType = await headContentType(target_, target.user_agent, target.nav_timeout_ms, headers);
+  const ownHeaders = headersForHost(hostHeaders, target_);
+  const headType = await headContentType(target_, target.user_agent, target.nav_timeout_ms, { ...headers, ...ownHeaders });
   if (headType && !headType.includes('html') && !headType.includes('xml')) {
     return { outcome: 'non-html', url: norm, record: { pageId: id, url: norm, week, runId: jobRunId, scannedAt: scannedAt(), status: 200, depth, nonHtml: { contentType: headType } } };
   }
@@ -195,6 +232,14 @@ export async function runPageJob({
     ...(proxy ? { proxy } : {}),
   });
   context.setDefaultNavigationTimeout(target.nav_timeout_ms);
+  const jar = cleanCookies(cookies);
+  if (jar.length) await context.addCookies(jar);
+  if (hostHeaders && Object.keys(hostHeaders).length) {
+    await context.route(
+      (u) => Object.keys(headersForHost(hostHeaders, u.toString())).length > 0,
+      (route) => route.fallback({ headers: { ...route.request().headers(), ...headersForHost(hostHeaders, route.request().url()) } }),
+    );
+  }
   const networkIdleCap = Math.min(parseInt(target.networkidle_cap_ms ?? 8000, 10), target.nav_timeout_ms);
   const settleDelay = parseInt(target.settle_delay_ms ?? 1000, 10);
 

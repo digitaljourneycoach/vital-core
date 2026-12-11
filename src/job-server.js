@@ -13,7 +13,9 @@ import { runPdfJob, pdfAnalyserFromEnv } from './pdf-job.js';
  * VITAL_JOB_SLOTS at once, one browser per slot reused across jobs. A request
  * past the slots is answered busy (503), never queued: the caller paces.
  *
- *   POST /page  { url, settings, siteOrigin?, httpsProblem?, robotsTxt?, engines?, depth?, headers?, proxy?, screenshot? }
+ *   POST /page  { url, settings, siteOrigin?, httpsProblem?, robotsTxt?, engines?, depth?, headers?, hostHeaders?, cookies?, proxy?, screenshot? }
+ *               hostHeaders: { "<host>": { name: value } } go only to that
+ *               host; cookies (Playwright's shape) sign the page in.
  *               screenshot: true adds one JPEG (pages with findings only) as
  *               base64 `screenshot_jpeg`; nothing is kept on the runner.
  *   POST /site  { url, settings, checks?, sitemapCap? }
@@ -22,7 +24,7 @@ import { runPdfJob, pdfAnalyserFromEnv } from './pdf-job.js';
  *
  * Listens on 127.0.0.1 unless VITAL_JOB_HOST says otherwise. When
  * VITAL_JOB_TOKEN is set, every request needs `Authorization: Bearer <token>`.
- * Job input (headers, access codes, proxy) is never logged.
+ * Job input (headers, cookies, access codes, proxy) is never logged.
  */
 
 const SLOTS = Math.max(1, parseInt(process.env.VITAL_JOB_SLOTS ?? '2', 10));
@@ -113,6 +115,8 @@ const server = http.createServer(async (req, res) => {
         priority: body.priority === true,
         runId: body.runId,
         headers: body.headers,
+        hostHeaders: body.hostHeaders,
+        cookies: body.cookies,
         proxy: body.proxy,
         screenshotsDir: shotDir,
       });
