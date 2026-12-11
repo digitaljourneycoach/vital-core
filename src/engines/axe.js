@@ -18,14 +18,20 @@ const MAX_TARGET_PATH = 4;
  * one selector): such a path is not a CSS selector for the top document, and
  * element-evidence.js must not resolve it against the wrong node.
  */
-export async function runAxe(page) {
+export async function runAxe(page, { aaa = false } = {}) {
   await page.evaluate(AXE_SOURCE);
-  const raw = await page.evaluate(async () => {
+  const raw = await page.evaluate(async (withAaa) => {
+    // axe ships its AAA rules switched off; a target that also wants to
+    // know about AAA turns them on, and the findings carry their AAA tags.
+    const rules = withAaa
+      ? Object.fromEntries(window.axe.getRules(['wcag2aaa', 'wcag21aaa', 'wcag22aaa']).map((r) => [r.ruleId, { enabled: true }]))
+      : undefined;
     return await window.axe.run(document, {
       resultTypes: ['violations', 'incomplete'],
       reporter: 'v2',
+      ...(rules ? { rules } : {}),
     });
-  });
+  }, aaa === true);
 
   const violations = {};
   let violationCount = 0;

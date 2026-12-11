@@ -14,6 +14,7 @@ import { ratesFor, shouldRun } from './lib/sampling.js';
 import { attachCollectors, auditLoadedPage } from './lib/page-audit.js';
 import { runSecurity } from './engines/security.js';
 import { runPublicInterest } from './engines/public-interest.js';
+import { classifyFinding, resolveWcag } from './lib/wcag.js';
 
 /**
  * Job mode: check one page (or one site's origin-level facts) for a caller
@@ -91,6 +92,52 @@ async function fetchText(url, userAgent, timeoutMs) {
   } catch {
     return '';
   }
+}
+
+const IMPACTS = new Set(['critical', 'serious', 'moderate', 'minor']);
+
+/**
+ * One line per failing rule, with its WCAG criterion and class already
+ * resolved, so a caller with no copy of vital-core's tables can sort AA
+ * from AAA and best practice. Examples keep the selector and where the
+ * element sits (CMS field, component, region and its nearest landmark), never its
+ * text or HTML.
+ */
+export function compactFindings(record) {
+  const out = [];
+  for (const [rule, v] of Object.entries(record?.axe?.violations ?? {})) {
+    const wcag = resolveWcag('axe-core', { tags: v.tags ?? [] });
+    out.push({
+      engine: 'axe',
+      rule,
+      impact: IMPACTS.has(v.impact) ? v.impact : null,
+      help: String(v.help ?? '').slice(0, 200),
+      help_url: String(v.helpUrl ?? ''),
+      count: v.count ?? 0,
+      wcag: wcag ? { sc: wcag.sc, level: wcag.level, version: wcag.wcag_version } : null,
+      class: classifyFinding('axe-core', { tags: v.tags ?? [] }, wcag),
+      examples: (v.examples ?? []).slice(0, 3).map((e) => ({
+        selector: String(e.element?.selector ?? e.target ?? '').slice(0, 200),
+        where: e.element?.where ?? null,
+        landmark: typeof e.semantic_context?.nearest_region?.role === 'string' ? e.semantic_context.nearest_region.role : null,
+      })),
+    });
+  }
+  for (const [rule, v] of Object.entries(record?.alfa?.failed ?? {})) {
+    const wcag = resolveWcag('alfa', { ruleId: rule });
+    out.push({
+      engine: 'alfa',
+      rule,
+      impact: null,
+      help: '',
+      help_url: String(v.ruleUrl ?? ''),
+      count: v.count ?? 0,
+      wcag: wcag ? { sc: wcag.sc, level: wcag.level, version: wcag.wcag_version } : null,
+      class: classifyFinding('alfa', { ruleId: rule }, wcag),
+      examples: (v.examples ?? []).slice(0, 3).map((e) => ({ selector: String(e.target ?? '').slice(0, 200), where: null, landmark: null })),
+    });
+  }
+  return out;
 }
 
 /**
@@ -309,7 +356,7 @@ export async function runPageJob({
       links.sameSite = [...same];
       links.all = [...all];
     }
-    return { outcome: redirect ? 'redirect' : 'ok', url: recUrl, redirect, record, links };
+    return { outcome: redirect ? 'redirect' : 'ok', url: recUrl, redirect, record, links, findings: compactFindings(record) };
   } catch (err) {
     const msg = String(err?.message ?? err);
     if (/Download is starting/i.test(msg)) {

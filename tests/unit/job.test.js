@@ -168,3 +168,20 @@ test('headersForHost and cleanCookies keep only well-formed values', async () =>
   const jar = cleanCookies([{ name: 'a', value: 'b', domain: '.example.org', sameSite: 'Weird', httpOnly: true }, { name: 'x', value: 'y' }, 'nope']);
   assert.deepEqual(jar, [{ name: 'a', value: 'b', domain: '.example.org', path: '/', httpOnly: true, secure: false, sameSite: 'Lax' }]);
 });
+
+test('a page job lists its findings with WCAG level and where each example sits', async () => {
+  routes.set('/aaa', { body: `<!doctype html><html lang="en"><title>AAA</title><header><img src="/x.png"></header><main><h1>AAA</h1>
+    <p style="color:#767676;background:#fff">Grey text that passes AA but fails AAA contrast.</p></main></html>` });
+  const plain = await job('/aaa', { engines: ['axe'] });
+  const img = plain.findings.find((f) => f.rule === 'image-alt');
+  assert.equal(img.impact, 'critical');
+  assert.equal(img.wcag.level, 'A');
+  assert.equal(img.class, 'WCAG 2.0 A');
+  assert.equal(img.examples[0].landmark, 'banner');
+  assert.ok(!plain.findings.some((f) => f.rule === 'color-contrast-enhanced'), 'AAA rules are off unless asked for');
+
+  const aaa = await runPageJob({ browser, url: `${base}/aaa`, settings: { ...settings(), axe_aaa: true }, siteOrigin: base, rawYaml: YAML_FIXTURE, engines: ['axe'] });
+  const enhanced = aaa.findings.find((f) => f.rule === 'color-contrast-enhanced');
+  assert.ok(enhanced, 'axe_aaa turns the AAA rules on');
+  assert.equal(enhanced.class, 'WCAG 2.x AAA');
+});

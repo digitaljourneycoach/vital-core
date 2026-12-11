@@ -16,6 +16,8 @@ import { runPdfJob, pdfAnalyserFromEnv } from './pdf-job.js';
  *   POST /page  { url, settings, siteOrigin?, httpsProblem?, robotsTxt?, engines?, depth?, headers?, hostHeaders?, cookies?, proxy?, screenshot? }
  *               hostHeaders: { "<host>": { name: value } } go only to that
  *               host; cookies (Playwright's shape) sign the page in.
+ *               The answer's `findings` list each failing rule with its
+ *               WCAG criterion and class (compactFindings).
  *               screenshot: true adds one JPEG (pages with findings only) as
  *               base64 `screenshot_jpeg`; nothing is kept on the runner.
  *   POST /site  { url, settings, checks?, sitemapCap? }
