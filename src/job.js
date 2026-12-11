@@ -157,6 +157,32 @@ export function headersForHost(hostHeaders, url) {
   return {};
 }
 
+/**
+ * A short hash of the page's element outline (tags and classes, no text), so
+ * pages built from one template share it whatever their words say. Lists are
+ * folded to one child per tag so a longer table or menu keeps the same shape.
+ */
+export async function pageShape(page) {
+  const outline = await page.evaluate(() => {
+    const walk = (el, depth) => {
+      if (depth > 6) return '';
+      const cls = [...el.classList].filter((c) => !/\d/.test(c)).sort().slice(0, 4).join('.');
+      const seen = new Set();
+      let kids = '';
+      for (const child of el.children) {
+        if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'svg'].includes(child.tagName)) continue;
+        const sub = walk(child, depth + 1);
+        if (seen.has(sub)) continue;
+        seen.add(sub);
+        kids += sub;
+      }
+      return `<${el.tagName.toLowerCase()}${cls ? '.' + cls : ''}>${kids}</>`;
+    };
+    return document.body ? walk(document.body, 0) : '';
+  }).catch(() => '');
+  return outline ? crypto.createHash('sha1').update(outline).digest('hex').slice(0, 16) : null;
+}
+
 /** Playwright cookies for a signed-in check, each tied to its own domain. */
 export function cleanCookies(cookies) {
   if (!Array.isArray(cookies)) return [];
@@ -337,6 +363,7 @@ export async function runPageJob({
     });
 
     if (hrefs) record.title = (await page.title().catch(() => '')).trim().slice(0, 255);
+    const shape = hrefs ? await pageShape(page) : null;
 
     const links = { sameSite: [], all: [] };
     if (hrefs) {
@@ -356,7 +383,7 @@ export async function runPageJob({
       links.sameSite = [...same];
       links.all = [...all];
     }
-    return { outcome: redirect ? 'redirect' : 'ok', url: recUrl, redirect, record, links, findings: compactFindings(record) };
+    return { outcome: redirect ? 'redirect' : 'ok', url: recUrl, redirect, record, links, findings: compactFindings(record), ...(shape ? { shape } : {}) };
   } catch (err) {
     const msg = String(err?.message ?? err);
     if (/Download is starting/i.test(msg)) {

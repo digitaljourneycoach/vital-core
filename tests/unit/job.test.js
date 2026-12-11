@@ -185,3 +185,15 @@ test('a page job lists its findings with WCAG level and where each example sits'
   assert.ok(enhanced, 'axe_aaa turns the AAA rules on');
   assert.equal(enhanced.class, 'WCAG 2.x AAA');
 });
+
+test('pages from one template share a shape whatever their words or list lengths', async () => {
+  const council = (name, rows) => `<!doctype html><html lang="en"><title>${name}</title><body><header class="site"><a href="/">DJC</a></header>
+    <main class="council"><h1>${name}</h1><ul class="rows">${rows.map((r) => `<li class="row">${r}</li>`).join('')}</ul></main></body></html>`;
+  routes.set('/c/a', { body: council('Adur', ['one', 'two']) });
+  routes.set('/c/b', { body: council('Brighton and Hove', ['one', 'two', 'three', 'four']) });
+  routes.set('/essay', { body: '<!doctype html><html lang="en"><title>Essay</title><body><article class="post"><h1>Essay</h1><p>Words</p><figure><img alt="x" src="/x.png"></figure></article></body></html>' });
+  const [a, b, essay] = await Promise.all(['/c/a', '/c/b', '/essay'].map((p) => job(p, { engines: [] })));
+  assert.match(a.shape, /^[0-9a-f]{16}$/);
+  assert.equal(a.shape, b.shape);
+  assert.notEqual(a.shape, essay.shape);
+});
