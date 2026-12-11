@@ -74,7 +74,7 @@ export async function auditLoadedPage({
     try { record.componentObservation = await runComponentObservation(page, target.componentSignatures); } catch { /* observation must never fail a page */ }
   }
   if (runs('axe')) {
-    record.axe = await runAxe(page);
+    record.axe = await runAxe(page, { aaa: target.axe_aaa === true });
     mark('axe');
     try {
       await attachElementEvidence(page, record.axe);

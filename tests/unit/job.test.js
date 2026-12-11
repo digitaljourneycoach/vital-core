@@ -135,3 +135,65 @@ test('screenshotIntoAnswer moves the JPEG into the answer and deletes the direct
   const none = screenshotIntoAnswer({ outcome: 'blocked' }, fsm.mkdtempSync(p.join(os.tmpdir(), 'shot-test-')));
   assert.equal(none.screenshot_jpeg, undefined);
 });
+
+test('host headers go to their own host only, and cookies sign the page in', async () => {
+  const other = `http://localhost:${server.address().port}`;
+  routes.set('/private', { body: `<!doctype html><html lang="en"><title>Private</title><main><h1>Private</h1><img alt="" src="${other}/pixel"></main></html>` });
+  routes.set('/pixel', { type: 'image/gif', body: '' });
+  const seen = {};
+  const listener = (req) => {
+    const p = req.url.split('?')[0];
+    if (p === '/private' || p === '/pixel') seen[`${req.method} ${p} ${req.headers.host.split(':')[0]}`] = { check: req.headers['x-site-check'] ?? '', cookie: req.headers.cookie ?? '' };
+  };
+  server.prependListener('request', listener);
+  const r = await job('/private', {
+    engines: [],
+    hostHeaders: { '127.0.0.1': { 'x-site-check': 'secret', 'bad header': 'x' } },
+    cookies: [{ name: 'session', value: 'abc', domain: '127.0.0.1', path: '/' }, { name: 'nodomain', value: 'x' }],
+  });
+  server.removeListener('request', listener);
+  assert.equal(r.outcome, 'ok');
+  assert.equal(seen['GET /private 127.0.0.1'].check, 'secret');
+  assert.equal(seen['HEAD /private 127.0.0.1'].check, 'secret');
+  assert.match(seen['GET /private 127.0.0.1'].cookie, /session=abc/);
+  assert.equal(seen['GET /pixel localhost'].check, '', 'never sent to another host');
+  assert.equal(seen['GET /pixel localhost'].cookie, '');
+});
+
+test('headersForHost and cleanCookies keep only well-formed values', async () => {
+  const { headersForHost, cleanCookies } = await import('../../src/job.js');
+  assert.deepEqual(headersForHost({ 'WWW.Example.org': { 'x-a': '1', 'x b': '2', 'x-c': 3 } }, 'https://www.example.org/p'), { 'x-a': '1' });
+  assert.deepEqual(headersForHost({ 'www.example.org': { 'x-a': '1' } }, 'https://cdn.example.org/p'), {});
+  assert.deepEqual(headersForHost(null, 'https://x.org/'), {});
+  const jar = cleanCookies([{ name: 'a', value: 'b', domain: '.example.org', sameSite: 'Weird', httpOnly: true }, { name: 'x', value: 'y' }, 'nope']);
+  assert.deepEqual(jar, [{ name: 'a', value: 'b', domain: '.example.org', path: '/', httpOnly: true, secure: false, sameSite: 'Lax' }]);
+});
+
+test('a page job lists its findings with WCAG level and where each example sits', async () => {
+  routes.set('/aaa', { body: `<!doctype html><html lang="en"><title>AAA</title><header><img src="/x.png"></header><main><h1>AAA</h1>
+    <p style="color:#767676;background:#fff">Grey text that passes AA but fails AAA contrast.</p></main></html>` });
+  const plain = await job('/aaa', { engines: ['axe'] });
+  const img = plain.findings.find((f) => f.rule === 'image-alt');
+  assert.equal(img.impact, 'critical');
+  assert.equal(img.wcag.level, 'A');
+  assert.equal(img.class, 'WCAG 2.0 A');
+  assert.equal(img.examples[0].landmark, 'banner');
+  assert.ok(!plain.findings.some((f) => f.rule === 'color-contrast-enhanced'), 'AAA rules are off unless asked for');
+
+  const aaa = await runPageJob({ browser, url: `${base}/aaa`, settings: { ...settings(), axe_aaa: true }, siteOrigin: base, rawYaml: YAML_FIXTURE, engines: ['axe'] });
+  const enhanced = aaa.findings.find((f) => f.rule === 'color-contrast-enhanced');
+  assert.ok(enhanced, 'axe_aaa turns the AAA rules on');
+  assert.equal(enhanced.class, 'WCAG 2.x AAA');
+});
+
+test('pages from one template share a shape whatever their words or list lengths', async () => {
+  const council = (name, rows) => `<!doctype html><html lang="en"><title>${name}</title><body><header class="site"><a href="/">DJC</a></header>
+    <main class="council"><h1>${name}</h1><ul class="rows">${rows.map((r) => `<li class="row">${r}</li>`).join('')}</ul></main></body></html>`;
+  routes.set('/c/a', { body: council('Adur', ['one', 'two']) });
+  routes.set('/c/b', { body: council('Brighton and Hove', ['one', 'two', 'three', 'four']) });
+  routes.set('/essay', { body: '<!doctype html><html lang="en"><title>Essay</title><body><article class="post"><h1>Essay</h1><p>Words</p><figure><img alt="x" src="/x.png"></figure></article></body></html>' });
+  const [a, b, essay] = await Promise.all(['/c/a', '/c/b', '/essay'].map((p) => job(p, { engines: [] })));
+  assert.match(a.shape, /^[0-9a-f]{16}$/);
+  assert.equal(a.shape, b.shape);
+  assert.notEqual(a.shape, essay.shape);
+});
